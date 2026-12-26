@@ -21,7 +21,7 @@ button:hover{filter:brightness(1.25)}#cut{background:#ff5a5214;border-color:var(
 input{font:14px system-ui;padding:11px;border-radius:8px;border:1px solid var(--ln);background:#162842;color:var(--tx)}
 </style></head><body><main>
 <header><div><h1>EV-SENTINEL</h1><small>Giám sát an toàn sạc xe điện (bản nghiên cứu)</small></div><b id="net">Đang kết nối</b></header>
-<section class="full" id="login"><h2>Đăng nhập MQTT</h2><input id="u" placeholder="Tên người dùng" autocomplete="username"> <input id="pw" type="password" placeholder="Mật khẩu" autocomplete="current-password"><button onclick="ketNoi()">Kết nối</button></section>
+<section class="full" id="login"><h2>Đăng nhập MQTT</h2><input id="u" placeholder="Tên người dùng" autocomplete="username"> <input id="pw" type="password" placeholder="Mật khẩu" autocomplete="current-password"><button id="connectBtn" onclick="ketNoi()">Kết nối</button><p id="loginStatus" role="status" aria-live="polite" style="margin-top:12px;white-space:normal">Nhập tài khoản MQTT của EMQX (evsafe_web).</p></section>
 <section class="full m">
 <div><span>Nhiệt độ cao nhất</span><b id="t">N/A</b></div><div><span>Điện áp</span><b id="v">N/A</b></div>
 <div><span>Dòng điện</span><b id="a">N/A</b></div><div><span>Công suất</span><b id="p">N/A</b></div></section>
@@ -57,20 +57,56 @@ function show(d){
  let seg=[];const draw=()=>{if(!seg.length)return;g.beginPath();seg.forEach(([x,y])=>g.lineTo(x,y));g.strokeStyle='#35e08a';g.lineWidth=3;g.stroke();
  g.lineTo(seg.at(-1)[0],175);g.lineTo(seg[0][0],175);g.fillStyle=fill;g.fill();seg=[]};
  hist.forEach((v,i)=>v==null?draw():seg.push([X(i),Y(v)]));draw()}
-const HOST='b411dc19.aka.ap-southeast-1.emqxsl.com';let mq,lastData=0,esp='';
+const HOST='b411dc19.aka.ap-southeast-1.emqxsl.com';let mq,lastData=0,esp='',attempt=0;
 const mat=t=>{show({});$('net').textContent=t};
-function ketNoi(){if(!window.mqtt){mat('Không tải được thư viện MQTT');return}
- if(mq)mq.end(true);mat('Đang kết nối');
- mq=mqtt.connect(`wss://${HOST}:8084/mqtt`,{username:$('u').value.trim(),password:$('pw').value,clientId:'web-'+Math.random().toString(16).slice(2,10),reconnectPeriod:5000});
- mq.on('connect',()=>{$('login').hidden=true;$('net').textContent='Đã vào máy chủ, chờ ESP32';mq.subscribe(['evsafe/data','evsafe/log','evsafe/status','evsafe/reply'])});
- mq.on('message',(t,m)=>{const s=m.toString();try{
-  if(t=='evsafe/data'){const d=JSON.parse(s);lastData=Date.now();show(d);$('net').textContent=d.sim?'ESP32 online, số mô phỏng':'ESP32 online, cảm biến thật'}
-  else if(t=='evsafe/log'){LOG=JSON.parse(s);drawLog()}
-  else if(t=='evsafe/reply')$('msg').textContent=s;
-  else if(s=='offline'){lastData=0;mat('ESP32 mất kết nối')}
- }catch{}});
- mq.on('error',e=>{mat('Lỗi: '+e.message);$('login').hidden=false});
- mq.on('close',()=>{lastData=0;mat('Mất kết nối máy chủ')})}
+function loginStatus(text,failed=false){
+ $('loginStatus').textContent=text;$('loginStatus').style.color=failed?'#ff766e':'#8ea2ba';
+}
+function describeMqttError(e){
+ const code=Number(e?.code ?? e?.returnCode ?? e?.reasonCode);
+ const detail=String(e?.message||'').slice(0,250);
+ if(code===4||code===5||code===134||code===135||/bad user|bad password|not authorized|unauthori[sz]ed|authentication/i.test(detail)){
+  return 'Máy chủ MQTT từ chối xác thực/quyền truy cập (mã '+(Number.isFinite(code)?code:'không rõ')+'). Kiểm tra tài khoản evsafe_web, mật khẩu và quyền trên EMQX.'+(detail?' Chi tiết: '+detail:'');
+ }
+ if(/timeout|timed out/i.test(detail))return 'Quá thời gian chờ MQTT: kiểm tra mạng, broker và cổng 8084. Chi tiết: '+detail;
+ return 'Lỗi MQTT'+(Number.isFinite(code)?' (mã '+code+')':'')+': '+(detail||'Phiên kết nối bị từ chối.');
+}
+function ketNoi(){
+ const username=$('u').value.trim(),password=$('pw').value;
+ if(!username||!password){$('login').hidden=false;loginStatus('Nhập đầy đủ tên người dùng và mật khẩu MQTT.',true);return;}
+ if(!window.mqtt){mat('Không tải được thư viện MQTT');loginStatus('Thư viện MQTT chưa tải được. Kiểm tra Internet rồi tải lại trang.',true);return;}
+ // Each login attempt has its own client; ignore late events from an older client.
+ const run=++attempt;const old=mq;mq=null;if(old)old.end(true);
+ lastData=0;let failure='',connack=null,accepted=false;
+ $('login').hidden=false;$('connectBtn').disabled=true;mat('Đang kết nối MQTT');loginStatus('Đang xác thực với EMQX...');
+ function isCurrent(){return run===attempt&&mq===client;}
+ function fail(text){if(!isCurrent())return;failure=text;lastData=0;$('login').hidden=false;$('connectBtn').disabled=false;mat('Kết nối MQTT thất bại');loginStatus(text,true);}
+ // No automatic retries after authentication failure. Avoid repeated wrong credentials.
+ let client;
+ try{client=mqtt.connect(`wss://${HOST}:8084/mqtt`,{username,password,protocolVersion:4,clientId:'web-'+Math.random().toString(16).slice(2,14),clean:true,connectTimeout:12000,reconnectPeriod:0});mq=client;}
+ catch(e){$('connectBtn').disabled=false;mat('Không thể kết nối MQTT');loginStatus(describeMqttError(e),true);return;}
+ client.on('packetreceive',p=>{if(!isCurrent()||p.cmd!=='connack')return;connack=p.returnCode??p.reasonCode??null;
+  if(connack!==null&&connack!==0)fail(describeMqttError({code:connack,message:'CONNACK từ broker'}));});
+ client.on('connect',()=>{if(!isCurrent())return;accepted=true;failure='';$('connectBtn').disabled=false;$('login').hidden=true;$('net').textContent='Đã xác thực MQTT, chờ ESP32';
+  client.subscribe(['evsafe/data','evsafe/log','evsafe/status','evsafe/reply'],(err,granted)=>{
+   if(!isCurrent())return;
+   if(err||granted?.some(x=>x.qos===128)){$('net').textContent='Đã đăng nhập MQTT nhưng không có quyền đọc topic';$('msg').textContent='Kiểm tra quyền Subscribe evsafe/* trên EMQX.';}
+  });});
+ client.on('message',(t,m)=>{if(!isCurrent())return;const text=m.toString();try{
+  if(t==='evsafe/data'){const d=JSON.parse(text);lastData=Date.now();show(d);$('net').textContent=d.sim===1?'ESP32 online, số mô phỏng':d.sim===0?'ESP32 online, cảm biến thật':'ESP32 online';}
+  else if(t==='evsafe/log'){LOG=JSON.parse(text);drawLog();}
+  else if(t==='evsafe/reply')$('msg').textContent=text;
+  else if(t==='evsafe/status'&&text==='offline'){lastData=0;mat('MQTT đã kết nối, ESP32 offline');}
+ }catch(e){$('msg').textContent='Lỗi dữ liệu nhận từ ESP32: '+String(e.message).slice(0,150);}});
+ client.on('error',e=>{if(isCurrent())fail(describeMqttError(e));});
+ client.on('close',()=>{if(!isCurrent())return;lastData=0;$('login').hidden=false;$('connectBtn').disabled=false;
+  if(failure){mat('Kết nối MQTT thất bại');loginStatus(failure,true);return;}
+  if(accepted){mat('Mất kết nối MQTT');loginStatus('Phiên MQTT đã bị đóng. Bấm Kết nối để thử lại.',true);}
+  else if(connack!==null&&connack!==0)fail(describeMqttError({code:connack,message:'CONNACK từ broker'}));
+  else fail('WebSocket/MQTT đã đóng trước khi nhận xác thực. Kiểm tra broker, mật khẩu và mạng.');
+ });
+}
+$('pw').addEventListener('keydown',e=>{if(e.key==='Enter'&&!$('connectBtn').disabled)ketNoi();});
 setInterval(()=>{if(lastData&&Date.now()-lastData>15000){lastData=0;mat('ESP32 không gửi dữ liệu')}},1000);
 function cmd(c){if(!mq?.connected||!lastData){$('msg').textContent='Lệnh chưa gửi được. Hãy ngắt nguồn bằng tay.';return}
  $('msg').textContent='Đã gửi, chờ ESP32 trả lời';mq.publish('evsafe/cmd',c)}
