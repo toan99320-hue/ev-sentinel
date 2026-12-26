@@ -20,13 +20,16 @@ button:hover{filter:brightness(1.25)}#cut{background:#ff5a5214;border-color:var(
 @media(max-width:620px){main{grid-template-columns:1fr}.m{grid-template-columns:1fr 1fr}}
 input{font:14px system-ui;padding:11px;border-radius:8px;border:1px solid var(--ln);background:#162842;color:var(--tx)}
 </style></head><body><main>
-<header><div><h1>EV-SENTINEL</h1><small>Giám sát an toàn sạc xe điện (mô hình 12 V)</small></div><b id="net">Đang kết nối</b></header>
+<header><div><h1>EV-SENTINEL</h1><small>Giám sát an toàn sạc xe điện (bản nghiên cứu)</small></div><b id="net">Đang kết nối</b></header>
 <section class="full" id="login"><h2>Đăng nhập MQTT</h2><input id="u" placeholder="Tên người dùng" autocomplete="username"> <input id="pw" type="password" placeholder="Mật khẩu" autocomplete="current-password"><button onclick="ketNoi()">Kết nối</button></section>
 <section class="full m">
-<div><span>Nhiệt độ cao nhất</span><b id="t">N/A</b></div><div><span>Điện áp DC</span><b id="v">N/A</b></div>
-<div><span>Dòng điện</span><b id="a">N/A</b></div><div><span>Công suất = V × I</span><b id="p">N/A</b></div></section>
+<div><span>Nhiệt độ cao nhất</span><b id="t">N/A</b></div><div><span>Điện áp</span><b id="v">N/A</b></div>
+<div><span>Dòng điện</span><b id="a">N/A</b></div><div><span>Công suất</span><b id="p">N/A</b></div></section>
+<section class="full" id="al" hidden style="border-color:var(--bad);color:var(--bad);font-weight:700"></section>
+<section><h2>Bản đồ nhiệt (25–60 °C)</h2><div id="heat" style="display:grid;grid-template-columns:repeat(8,1fr);gap:3px"></div></section>
+<section><h2>Nhiệt độ ổ cắm</h2><b id="st" style="font-size:28px">N/A</b><h2 style="margin-top:20px">Tốc độ tăng nhiệt</h2><b id="rt" style="font-size:28px">N/A</b></section>
 <section class="full"><h2>Điểm rủi ro</h2><div id="ring"><div><span id="score">N/A</span><br>/ 100<div id="why">Chưa có dữ liệu.</div></div></div>
-<p><small>Tính theo luật, chưa phải AI: nhiệt độ (tối đa 70) + tốc độ tăng nhiệt (tối đa 30). Ngưỡng là giả định.</small></p></section>
+<p><small>Điểm do ESP32 tính theo luật trong code; ngưỡng chưa hiệu chuẩn.</small></p></section>
 <section class="full"><h2>Nhiệt độ cao nhất, 60 mẫu gần nhất</h2><canvas id="c" width="900" height="180"></canvas></section>
 <section class="full"><h2>Điều khiển: <span id="relay">N/A</span></h2>
 <button id="cut" onclick="cmd('off')">Ngắt nguồn khẩn cấp</button>
@@ -35,11 +38,14 @@ input{font:14px system-ui;padding:11px;border-radius:8px;border:1px solid var(--
 <section class="full"><h2>Lịch sử sạc và ngắt nguồn</h2><label><input type="checkbox" id="only" onchange="drawLog()"> Chỉ xem lần tự ngắt</label><div id="log">Chưa có lần sạc nào.</div><div id="one"></div></section>
 </main><script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
-const $=id=>document.getElementById(id),hist=[];
+const $=id=>document.getElementById(id),hist=[];for(let i=0;i<64;i++){const e=document.createElement('i');e.style.cssText='aspect-ratio:1;border-radius:3px;background:#8883';$('heat').appendChild(e)}
 const f=(x,u,d=1)=>x==null?'N/A':x.toFixed(d)+u;
 function show(d){
  $('t').textContent=f(d.t,' °C');$('v').textContent=f(d.v,' V');$('a').textContent=f(d.a,' A',2);
- $('p').textContent=f(d.v==null||d.a==null?null:d.v*d.a,' W');
+ $('p').textContent=f(d.power,' W');
+ $('st').textContent=f(d.socket,' °C');$('rt').textContent=f(d.rate,' °C/phút');
+ $('al').hidden=!(d.alarm||d.warning);$('al').textContent=d.alarm?'BÁO ĐỘNG ĐÃ KHÓA: '+(WHY[d.why]||d.reason)+'. Phải reset tại mạch hoặc gõ reset trong Serial.':'Cảnh báo: thông số đang tiến gần ngưỡng.';
+ [...$('heat').children].forEach((e,i)=>{const v=d.px?.[i];e.style.background=v==null?'#8883':`hsl(${240-240*Math.min(1,Math.max(0,(v-25)/35))} 85% 50%)`;e.title=v==null?'N/A':v+' °C'});
  $('score').textContent=d.score??'N/A';const r=$('ring');r.style.setProperty('--p',d.score||0);r.style.setProperty('--c',d.score>=70?'#ff5a52':d.score>=40?'#ffb340':'#35e08a');
  $('score').parentNode.parentNode.title='';document.querySelector('main').style.setProperty('--c',r.style.getPropertyValue('--c'));
  $('why').textContent=d.score==null?'Chưa có dữ liệu.':d.score>=70?'Nguy cơ cao: kiểm tra ngay.':d.score>=40?'Cần theo dõi.':'Nguy cơ thấp.';
@@ -58,17 +64,17 @@ function ketNoi(){if(!window.mqtt){mat('Không tải được thư viện MQTT')
  mq=mqtt.connect(`wss://${HOST}:8084/mqtt`,{username:$('u').value.trim(),password:$('pw').value,clientId:'web-'+Math.random().toString(16).slice(2,10),reconnectPeriod:5000});
  mq.on('connect',()=>{$('login').hidden=true;$('net').textContent='Đã vào máy chủ, chờ ESP32';mq.subscribe(['evsafe/data','evsafe/log','evsafe/status','evsafe/reply'])});
  mq.on('message',(t,m)=>{const s=m.toString();try{
-  if(t=='evsafe/data'){const d=JSON.parse(s);lastData=Date.now();show(d);$('net').textContent='ESP32 online, số nhập từ Serial'}
+  if(t=='evsafe/data'){const d=JSON.parse(s);lastData=Date.now();show(d);$('net').textContent=d.sim?'ESP32 online, số mô phỏng':'ESP32 online, cảm biến thật'}
   else if(t=='evsafe/log'){LOG=JSON.parse(s);drawLog()}
   else if(t=='evsafe/reply')$('msg').textContent=s;
   else if(s=='offline'){lastData=0;mat('ESP32 mất kết nối')}
  }catch{}});
  mq.on('error',e=>{mat('Lỗi: '+e.message);$('login').hidden=false});
  mq.on('close',()=>{lastData=0;mat('Mất kết nối máy chủ')})}
-setInterval(()=>{if(lastData&&Date.now()-lastData>7000){lastData=0;mat('ESP32 không gửi dữ liệu')}},1000);
+setInterval(()=>{if(lastData&&Date.now()-lastData>15000){lastData=0;mat('ESP32 không gửi dữ liệu')}},1000);
 function cmd(c){if(!mq?.connected||!lastData){$('msg').textContent='Lệnh chưa gửi được. Hãy ngắt nguồn bằng tay.';return}
  $('msg').textContent='Đã gửi, chờ ESP32 trả lời';mq.publish('evsafe/cmd',c)}
-const WHY=['','Ngắt từ web','Ngắt từ Serial','Tự ngắt: quá nhiệt','Tự ngắt: điểm rủi ro cao'];let LOG=[];
+const WHY=['','Ngắt từ web','Ngắt từ Serial','Pin quá nóng','Điểm rủi ro cao','Ổ cắm quá nóng','Điện áp bất thường','Quá dòng','Lỗi cảm biến','Còn điện sau khi ngắt','Không đóng được điện','Nhiệt tăng quá nhanh'];let LOG=[];
 function drawLog(){const L=LOG.filter(x=>!$('only').checked||x.w>2);$('one').textContent='';$('log').textContent=L.length?'':'Chưa có lần sạc nào.';
  L.forEach(x=>{const b=document.createElement('button');b.textContent=`${x.s?new Date(x.s*1000).toLocaleString('vi-VN'):'Không rõ giờ'} · ${x.d} giây · cao nhất ${x.t} °C · điểm ${x.r} · ${WHY[x.w]}`;
  b.onclick=()=>{$('one').innerHTML=`<p>Nhiệt độ trong lần sạc này (°C): ${x.c.join(', ')||'N/A'}</p><svg viewBox="0 0 400 100" width="100%"><polyline fill="none" stroke="#35e08a" stroke-width="2" points="${x.c.map((v,i)=>i*400/Math.max(1,x.c.length-1)+','+(100-(v-20)*1.5)).join(' ')}"/></svg>`};$('log').appendChild(b)})}
